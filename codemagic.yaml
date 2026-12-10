@@ -1,0 +1,59 @@
+# Codemagic 构建配置 —— 免 Mac 产出未签名 IPA
+# 放到仓库根目录，Codemagic 会自动识别
+
+workflows:
+  ios-unsigned:
+    name: MusicFree iOS (unsigned)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      node: 22.22.1          # 项目 engines 要求 >= 22.22.1
+      xcode: 16.4
+      cocoapods: default
+      vars:
+        XCODE_WORKSPACE: "ios/MusicFree.xcworkspace"
+        XCODE_SCHEME: "MusicFree"
+
+    scripts:
+      - name: 版本信息
+        script: |
+          node -v
+          xcodebuild -version
+          pod --version
+
+      - name: 安装 JS 依赖
+        script: |
+          npm ci --no-audit --no-fund
+
+      - name: 固定 NODE_BINARY
+        script: |
+          echo "export NODE_BINARY=$(command -v node)" > ios/.xcode.env.local
+
+      - name: 安装 Pods
+        script: |
+          cd ios && pod install --repo-update
+
+      - name: 编译（全关签名）
+        script: |
+          xcodebuild archive \
+            -workspace "$XCODE_WORKSPACE" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/build/MusicFree.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS=""
+
+      - name: 打包成 ipa
+        script: |
+          mkdir -p build/Payload
+          cp -R build/MusicFree.xcarchive/Products/Applications/MusicFree.app build/Payload/
+          cd build && zip -qry MusicFree-unsigned.ipa Payload
+          ls -lh MusicFree-unsigned.ipa
+
+    artifacts:
+      - build/*.ipa
+      - build/MusicFree.xcarchive
