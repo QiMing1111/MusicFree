@@ -1,0 +1,123 @@
+name: Build iOS
+
+# 手动触发：仓库 Actions 页面点 Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      scheme:
+        description: 'Xcode scheme'
+        required: false
+        default: 'MusicFree'
+      configuration:
+        description: 'Build configuration'
+        required: false
+        default: 'Release'
+
+jobs:
+  build:
+    # macos-15 自带 Xcode 16.x，满足 MusicFree 的 iOS 16.4 部署目标
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    env:
+      EXPO_NO_TELEMETRY: '1'
+      CI: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Show toolchain versions
+        run: |
+          node -v
+          npm -v
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+          pod --version || true
+
+      - name: Install JS dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Pin NODE_BINARY for Xcode build phase
+        run: |
+          # Xcode 的 "Bundle React Native code and images" 阶段 PATH 很窄，
+          # 不显式指定 node 路径会报 "node: command not found"
+          echo "export NODE_BINARY=$(command -v node)" > ios/.xcode.env.local
+          cat ios/.xcode.env.local
+
+      - name: Install CocoaPods
+        run: |
+          if [ -f Gemfile ]; then
+            bundle config set --local path 'vendor/bundle'
+            bundle install --jobs 4 --retry 3
+          else
+            sudo gem install cocoapods
+          fi
+
+      - name: Pod install
+        working-directory: ios
+        run: |
+          if [ -f ../Gemfile ]; then
+            bundle exec pod install --repo-update
+          else
+            pod install --repo-update
+          fi
+
+      - name: Build archive (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -workspace ios/MusicFree.xcworkspace \
+            -scheme "${{ inputs.scheme }}" \
+            -configuration "${{ inputs.configuration }}" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$GITHUB_WORKSPACE/build/MusicFree.xcarchive" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData" \
+            -allowProvisioningUpdates NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            | tee "$GITHUB_WORKSPACE/build/xcodebuild.log"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$GITHUB_WORKSPACE/build/MusicFree.xcarchive/Products/Applications/MusicFree.app"
+          test -d "$APP" || { echo "找不到 .app，构建可能失败了"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/build/Payload"
+          cp -R "$APP" "$GITHUB_WORKSPACE/build/Payload/"
+          cd "$GITHUB_WORKSPACE/build"
+          zip -qry MusicFree-unsigned.ipa Payload
+          echo "--- 产物 ---"
+          ls -lh MusicFree-unsigned.ipa
+          echo "--- 包内结构 ---"
+          unzip -l MusicFree-unsigned.ipa | head -20
+
+      - name: Upload IPA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicFree-unsigned-ipa
+          path: build/MusicFree-unsigned.ipa
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
